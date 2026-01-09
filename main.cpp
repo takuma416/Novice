@@ -33,7 +33,7 @@ namespace Config {
 // Supabase Realtime WebSocket の URLプロジェクト固有のエンドポイント
 const std::string kSupabaseUrl = "wss://yajakiioplnfztytplqx.supabase.co/realtime/v1/websocket"
                                  "?apikey=sb_publishable_ao7aqaPwFEDfsx2uwog3yw_CTaEzpoP&vsn=1.0.0";
-// Phoenix チャンネルのトピック（例: public:messages）
+// Phoenix チャンネルのトピック
 const std::string kTopic = "realtime:public:messages";
 // 認証トークン（ここでは publishable key を使用）実運用では認証済みトークン
 const std::string kUserToken = "sb_publishable_ao7aqaPwFEDfsx2uwog3yw_CTaEzpoP";
@@ -114,6 +114,22 @@ std::string MakePresenceTrackMessage(const std::string& topic, const std::string
 	jsonObject["payload"]["event"] = "track"; // track サブイベント
 	jsonObject["payload"]["payload"]["user_name"] = userName;
 	jsonObject["payload"]["payload"]["online_at"] = isoTime;
+
+	return jsonObject.dump();
+}
+
+// 【追加】チャットメッセージ生成（Broadcast）
+std::string MakeChatMessage(const std::string& topic, const std::string& userName, const std::string& message) {
+	json jsonObject;
+	jsonObject["topic"] = topic;
+	jsonObject["event"] = "broadcast"; // 全員に配信するイベント
+	jsonObject["ref"] = "chat_1";
+
+	// Broadcast用のPayload構造
+	jsonObject["payload"]["type"] = "broadcast";
+	jsonObject["payload"]["event"] = "chat_message"; // イベント名
+	jsonObject["payload"]["payload"]["user_name"] = userName;
+	jsonObject["payload"]["payload"]["message"] = message;
 
 	return jsonObject.dump();
 }
@@ -206,6 +222,44 @@ private:
 			activityMessages_.erase(activityMessages_.begin());
 		}
 	}
+};
+
+// 【追加】チャット関連データ構造と管理クラス
+struct ChatEntry {
+	std::string userName;
+	std::string message;
+	std::string timeStr;
+};
+
+class ChatManager {
+public:
+	void AddMessage(const std::string& userName, const std::string& message) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		ChatEntry entry;
+		entry.userName = userName;
+		entry.message = message;
+		entry.timeStr = Utils::GetCurrentTimeLocal();
+		messages_.push_back(entry);
+
+		// 履歴上限（例：50件）
+		if (messages_.size() > 50) {
+			messages_.erase(messages_.begin());
+		}
+	}
+
+	void Clear() {
+		std::lock_guard<std::mutex> lock(mutex_);
+		messages_.clear();
+	}
+
+	std::vector<ChatEntry> GetMessages() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return messages_;
+	}
+
+private:
+	mutable std::mutex mutex_;
+	std::vector<ChatEntry> messages_;
 };
 
 // Realtime 接続状態クラス
@@ -355,6 +409,30 @@ void ParsePresenceState(const std::string& jsonString, std::vector<PresenceEntry
 		}
 	}
 }
+
+// 【追加】チャットメッセージのパース
+bool ParseChatMessage(const std::string& jsonString, ChatEntry& outEntry) {
+	if (!nlohmann::json::accept(jsonString)) {
+		return false;
+	}
+	json parsedJson = json::parse(jsonString, nullptr, false);
+
+	// Broadcastイベントかつ、chat_messageであることを確認
+	if (parsedJson.value("event", "") == "broadcast") {
+		if (parsedJson.contains("payload")) {
+			json payload = parsedJson["payload"];
+			if (payload.value("event", "") == "chat_message" && payload.contains("payload")) {
+				json data = payload["payload"];
+				if (data.contains("user_name") && data.contains("message")) {
+					outEntry.userName = data["user_name"].get<std::string>();
+					outEntry.message = data["message"].get<std::string>();
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
 } // namespace PresenceParser
 
 // UI 描画補助
@@ -459,6 +537,35 @@ void DrawPresenceInfo(const PresenceManager& presenceManager) {
 	}
 	ImGui::EndChild();
 }
+
+// 【変更】チャットウィンドウ描画（戻り値を bool に変更し、引数 sendTrigger を削除）
+bool DrawChatWindow(const ChatManager& chatManager, char* inputBuf) {
+
+	// チャットログ表示エリア
+	ImGui::BeginChild("ChatLog", ImVec2(0, 400), true);
+	auto messages = chatManager.GetMessages();
+	for (const auto& msg : messages) {
+		ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "[%s] %s:", msg.timeStr.c_str(), msg.userName.c_str());
+		ImGui::SameLine();
+		ImGui::TextWrapped("%s", msg.message.c_str());
+	}
+	// 自動スクロール（簡易実装）
+	if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+		ImGui::SetScrollHereY(1.0f);
+	ImGui::EndChild();
+
+	// 入力エリア
+	bool triggered = false;
+	bool enterPressed = ImGui::InputText("Message", inputBuf, 256, ImGuiInputTextFlags_EnterReturnsTrue);
+	ImGui::SameLine();
+	if (ImGui::Button("Send") || enterPressed) {
+		if (strlen(inputBuf) > 0) {
+			triggered = true;
+		}
+	}
+
+	return triggered;
+}
 } // namespace UI
 
 // メイン関数：WinMain
@@ -488,11 +595,13 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 	char previousKeys[256] = {0};
 
 	std::string displayUserName = "GC2D_04_オガワ_タクマ"; // 表示用ユーザ名
+	char chatInputBuf[256] = "";              // 【追加】チャット入力バッファ
 
 	// ixwebsocket 初期化
 	ix::initNetSystem();
 	RealtimeConnectionState connectionState;
 	PresenceManager presenceManager;
+	ChatManager chatManager; // 【追加】
 
 	std::unique_ptr<ix::WebSocket> webSocketPtr;
 	uint32_t currentFrame = 0;
@@ -506,6 +615,7 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 			webSocketPtr.reset();
 		}
 		presenceManager.Clear();
+		chatManager.Clear(); // 【追加】クリア
 		presenceTrackSent = false;
 
 		webSocketPtr = std::make_unique<ix::WebSocket>();
@@ -560,6 +670,15 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 					}
 				}
 
+				// 【追加】Broadcast (Chat) 受信
+				if (receivedText.find("broadcast") != std::string::npos && receivedText.find("chat_message") != std::string::npos) {
+					ChatEntry chatEntry;
+					bool parsed = PresenceParser::ParseChatMessage(receivedText, chatEntry);
+					if (parsed) {
+						chatManager.AddMessage(chatEntry.userName, chatEntry.message);
+					}
+				}
+
 			} else if (messagePtr->type == ix::WebSocketMessageType::Error) {
 				connectionState.SetError(messagePtr->errorInfo.reason);
 
@@ -591,19 +710,45 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 		}
 
 #ifdef USE_IMGUI
+		// 元々の「Status」ウィンドウ（Heartbeat, Presence含む）
 		ImGui::Begin("Status");
 		if (ImGui::Button("Connect")) {
 			StartWebSocket();
 		}
 		ImGui::SameLine();
-		ImGui::Text("Name: %s", displayUserName.c_str());
+
 		UI::DrawConnectionStatus(snapshot);
 		if (snapshot.status == RealtimeConnectionState::Status::Connected) {
 			UI::DrawJoinStatus(snapshot.joined);
+			// Heartbeat
 			UI::DrawHeartbeatStatus(static_cast<int32_t>(currentFrame), snapshot);
+			// Presence (元のサイズで表示)
 			UI::DrawPresenceInfo(presenceManager);
 		}
-		ImGui::End();
+		ImGui::End(); // Status Window End
+
+		// 新しい「Chat」ウィンドウの追加
+		if (snapshot.joined) {
+			ImGui::Begin("Chat");
+
+			// 【変更】戻り値でトリガーを取得
+			bool sendTriggered = UI::DrawChatWindow(chatManager, chatInputBuf);
+
+			if (sendTriggered) {
+				// 送信処理
+				std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf);
+				webSocketPtr->sendText(msgPayload);
+
+				// 自分のメッセージをローカルの履歴に即座に追加（自己エコー対策）
+				chatManager.AddMessage(displayUserName, chatInputBuf);
+
+				// 入力欄クリアとフォーカス維持
+				chatInputBuf[0] = '\0';
+				ImGui::SetItemDefaultFocus();
+				ImGui::SetKeyboardFocusHere(-1);
+			}
+			ImGui::End(); // Chat Window End
+		}
 #endif
 
 		Novice::EndFrame();
