@@ -14,6 +14,10 @@
 
 #include "nlohmann/json.hpp"
 
+#include <unordered_set>
+#define UUID_SYSTEM_GENERATOR
+#include "uuid.h"
+
 #include <Novice.h>
 #ifdef USE_IMGUI
 #include <imgui.h>
@@ -43,17 +47,6 @@ const int32_t kHeartbeatIntervalFrames = 180;
 
 // ユーティリティ関数群
 namespace Utils {
-// 簡易 UUID 判定ハイフン位置と全長のみ検査
-// 厳密検査時は正規表現の利用を推奨
-bool IsUUID(const std::string& candidate) {
-	if (candidate.length() != 36) {
-		return false;
-	}
-	if (candidate[8] != '-' || candidate[13] != '-' || candidate[18] != '-' || candidate[23] != '-') {
-		return false;
-	}
-	return true;
-}
 
 // 現在時刻を ISO8601（UTC）形式に整形する関数
 std::string GetCurrentTimeISO8601() {
@@ -119,20 +112,24 @@ std::string MakePresenceTrackMessage(const std::string& topic, const std::string
 }
 
 // 【追加】チャットメッセージ生成（Broadcast）
-std::string MakeChatMessage(const std::string& topic, const std::string& userName, const std::string& message) {
+// ★ スライド6枚目　引数を追加
+std::string MakeChatMessage(const std::string& topic, const std::string& userName, const std::string& message, const std::string& messageId) {
 	json jsonObject;
 	jsonObject["topic"] = topic;
 	jsonObject["event"] = "broadcast"; // 全員に配信するイベント
 	jsonObject["ref"] = "chat_1";
+	jsonObject["payload"]["payload"]["message_id"] = messageId;
 
 	// Broadcast用のPayload構造
 	jsonObject["payload"]["type"] = "broadcast";
 	jsonObject["payload"]["event"] = "chat_message"; // イベント名
 	jsonObject["payload"]["payload"]["user_name"] = userName;
 	jsonObject["payload"]["payload"]["message"] = message;
+	// ★ スライド6枚目　メッセージIDを代入する命令を追加
 
 	return jsonObject.dump();
 }
+
 } // namespace MessageFactory
 
 // Presence 関連データ構造
@@ -229,16 +226,30 @@ struct ChatEntry {
 	std::string userName;
 	std::string message;
 	std::string timeStr;
+	// ★ スライド6枚目　メッセージID追加
+	std::string messageId;
+	
 };
 
 class ChatManager {
 public:
-	void AddMessage(const std::string& userName, const std::string& message) {
+	void AddMessage(const std::string& userName, const std::string& message, const std::string& messageId) {
 		std::lock_guard<std::mutex> lock(mutex_);
+		//std::unordered_set<std::string> seenMessageIds_;
+		// ★ スライド7枚目　登録IDチェックのif文
+		if (seenMessageIds_.find(messageId) != seenMessageIds_.end()) {
+			return;
+		}
+
+		seenMessageIds_.insert(messageId);
+
 		ChatEntry entry;
 		entry.userName = userName;
 		entry.message = message;
 		entry.timeStr = Utils::GetCurrentTimeLocal();
+		// ★ スライド7枚目 entry.messageId に messageIdを代入
+		entry.messageId=messageId;
+
 		messages_.push_back(entry);
 
 		// 履歴上限（例：50件）
@@ -250,6 +261,7 @@ public:
 	void Clear() {
 		std::lock_guard<std::mutex> lock(mutex_);
 		messages_.clear();
+		seenMessageIds_.clear();
 	}
 
 	std::vector<ChatEntry> GetMessages() const {
@@ -260,6 +272,8 @@ public:
 private:
 	mutable std::mutex mutex_;
 	std::vector<ChatEntry> messages_;
+	// ★ スライド7枚目　seenMessageIds_を追加
+	std::unordered_set<std::string> seenMessageIds_;
 };
 
 // Realtime 接続状態クラス
@@ -347,7 +361,7 @@ bool ParsePresenceDiff(const std::string& jsonString, std::vector<PresenceEntry>
 			const std::string candidateKey = item.key();
 			const json& valueObject = item.value();
 
-			if (Utils::IsUUID(candidateKey)) {
+			if (uuids::uuid::is_valid_uuid(candidateKey)) {
 				if (valueObject.contains("metas") && !valueObject["metas"].empty()) {
 					json meta = valueObject["metas"][0];
 					if (meta.contains("user_name")) {
@@ -364,7 +378,7 @@ bool ParsePresenceDiff(const std::string& jsonString, std::vector<PresenceEntry>
 			const std::string candidateKey = item.key();
 			const json& valueObject = item.value();
 
-			if (Utils::IsUUID(candidateKey)) {
+			if (uuids::uuid::is_valid_uuid(candidateKey)) {
 				std::string userNameFallback = candidateKey;
 				if (valueObject.contains("metas") && !valueObject["metas"].empty()) {
 					json meta = valueObject["metas"][0];
@@ -397,7 +411,7 @@ void ParsePresenceState(const std::string& jsonString, std::vector<PresenceEntry
 			const std::string candidateKey = item.key();
 			const json& valueObject = item.value();
 
-			if (Utils::IsUUID(candidateKey)) {
+			if (uuids::uuid::is_valid_uuid(candidateKey)) {
 				if (valueObject.contains("metas") && !valueObject["metas"].empty()) {
 					json meta = valueObject["metas"][0];
 					if (meta.contains("user_name")) {
@@ -423,9 +437,11 @@ bool ParseChatMessage(const std::string& jsonString, ChatEntry& outEntry) {
 			json payload = parsedJson["payload"];
 			if (payload.value("event", "") == "chat_message" && payload.contains("payload")) {
 				json data = payload["payload"];
-				if (data.contains("user_name") && data.contains("message")) {
+				if (data.contains("user_name") && data.contains("message") && data.contains("message_id")) {
 					outEntry.userName = data["user_name"].get<std::string>();
 					outEntry.message = data["message"].get<std::string>();
+					// ★ スライド6枚目　messageIdをParse
+					outEntry.messageId = data["message_id"].get<std::string>();
 					return true;
 				}
 			}
@@ -545,6 +561,8 @@ bool DrawChatWindow(const ChatManager& chatManager, char* inputBuf) {
 	ImGui::BeginChild("ChatLog", ImVec2(0, 400), true);
 	auto messages = chatManager.GetMessages();
 	for (const auto& msg : messages) {
+		// ★ スライド8枚目の命令を追加
+		ImGui::TextWrapped("msgId:%s", msg.messageId.c_str());
 		ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "[%s] %s:", msg.timeStr.c_str(), msg.userName.c_str());
 		ImGui::SameLine();
 		ImGui::TextWrapped("%s", msg.message.c_str());
@@ -673,9 +691,8 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 				// 【追加】Broadcast (Chat) 受信
 				if (receivedText.find("broadcast") != std::string::npos && receivedText.find("chat_message") != std::string::npos) {
 					ChatEntry chatEntry;
-					bool parsed = PresenceParser::ParseChatMessage(receivedText, chatEntry);
-					if (parsed) {
-						chatManager.AddMessage(chatEntry.userName, chatEntry.message);
+					if (PresenceParser::ParseChatMessage(receivedText, chatEntry)) {
+						chatManager.AddMessage(chatEntry.userName, chatEntry.message, chatEntry.messageId);
 					}
 				}
 
@@ -735,12 +752,18 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 			bool sendTriggered = UI::DrawChatWindow(chatManager, chatInputBuf);
 
 			if (sendTriggered) {
+				// UUID生成
+				// ★ スライド6枚目　auto uuidを定義
+				// ★ スライド6枚目　auto messageIdを定義
+				auto uuid = uuids::uuid_system_generator{}();
+				auto messageId = uuids::to_string(uuid);
+
 				// 送信処理
-				std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf);
+				std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf, messageId);
 				webSocketPtr->sendText(msgPayload);
 
 				// 自分のメッセージをローカルの履歴に即座に追加（自己エコー対策）
-				chatManager.AddMessage(displayUserName, chatInputBuf);
+				chatManager.AddMessage(displayUserName, chatInputBuf, messageId);
 
 				// 入力欄クリアとフォーカス維持
 				chatInputBuf[0] = '\0';
